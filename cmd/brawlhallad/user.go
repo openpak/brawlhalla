@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,27 +37,45 @@ import (
 const handshakeBanner = "Brawlhalla client to server protocol 1.0"
 
 type server struct {
-	ids identityClient
-	seq atomic.Uint64
+	ids   identityClient
+	seq   atomic.Uint64
+	game  *gameServer
+	rooms *roomManager
 }
 
-func newServer(ids identityClient) *server { return &server{ids: ids} }
+func newServer(ids identityClient, gs *gameServer) *server {
+	return &server{
+		ids:   ids,
+		game:  gs,
+		rooms: newRoomManager(gs),
+	}
+}
 
 type userConn struct {
-	srv       *server
-	c         net.Conn
-	w         *bufio.Writer
-	tag       string
-	n         uint64
-	challenge byte // 0 until LOGIN_CHALLENGE went out
-	version   uint32
-	player    *player
+	srv          *server
+	c            net.Conn
+	writeMu      sync.Mutex
+	w            *bufio.Writer
+	tag          string
+	n            uint64
+	challenge    byte // 0 until LOGIN_CHALLENGE went out
+	version      uint32
+	player       *player
+	brawlhallaID uint32
+}
+
+func (u *userConn) playerName() string {
+	if u.player != nil && u.player.Nickname != "" {
+		return u.player.Nickname
+	}
+	return "Player"
 }
 
 func (s *server) serveUser(c net.Conn) {
 	defer c.Close()
 	u := &userConn{srv: s, c: c, w: bufio.NewWriter(c), n: s.seq.Add(1)}
 	u.tag = redact.Tag(c.RemoteAddr().String())
+	defer s.rooms.onDisconnect(u)
 	log.Printf("[user %s] connected", u.tag)
 	r := bufio.NewReader(c)
 	for {
@@ -74,10 +93,6 @@ func (s *server) serveUser(c net.Conn) {
 			log.Printf("[user %s] packet %d: %v; closing", u.tag, p.Type, err)
 			return
 		}
-		if err := u.w.Flush(); err != nil {
-			log.Printf("[user %s] write: %s", u.tag, redact.Err(err))
-			return
-		}
 	}
 }
 
@@ -87,9 +102,15 @@ func (u *userConn) send(p *netlib.Packet) error {
 		return err
 	}
 	u.dump("out", p)
-	_, err = u.w.Write(raw)
-	return err
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	if _, err := u.w.Write(raw); err != nil {
+		return err
+	}
+	return u.w.Flush()
 }
+
+func (u *userConn) sendAsync(p *netlib.Packet) error { return u.send(p) }
 
 func (u *userConn) handle(p *netlib.Packet) error {
 	r := netlib.NewReader(p.Payload)
@@ -108,6 +129,66 @@ func (u *userConn) handle(p *netlib.Packet) error {
 		return u.login(r)
 	case netlib.ClientUserserverPing:
 		return u.send(netlib.New(netlib.ClientUserserverPing).Finish())
+	}
+	if u.brawlhallaID == 0 {
+		log.Printf("[user %s] unauthenticated packet %d (%d bytes)", u.tag, p.Type, len(p.Payload))
+		return nil
+	}
+	switch p.Type {
+	case netlib.CustomGameCreate:
+		return u.srv.rooms.handleCustomGameCreate(u, r)
+	case netlib.CustomGameJoin:
+		return u.srv.rooms.handleCustomGameJoin(u, r, false)
+	case netlib.RequestSpectate:
+		return u.srv.rooms.handleCustomGameJoin(u, r, true)
+	case netlib.CustomGameUpdateSettings:
+		return u.srv.rooms.handleCustomGameUpdateSettings(u, r)
+	case netlib.CustomGameSetCharacter:
+		return u.srv.rooms.handleCustomGameSetCharacter(u, r)
+	case netlib.CustomGameUnselectChar:
+		return u.srv.rooms.handleCustomGameUnselectChar(u, r)
+	case netlib.CustomGameSetTeam:
+		return u.srv.rooms.handleCustomGameSetTeam(u, r)
+	case netlib.CustomGameAddGuest:
+		return u.srv.rooms.handleCustomGameAddGuest(u, r)
+	case netlib.CustomGameRemoveGuest:
+		return u.srv.rooms.handleCustomGameRemoveGuest(u, r)
+	case netlib.CustomGameChangeBotDifficulty:
+		return u.srv.rooms.handleCustomGameChangeBotDifficulty(u, r)
+	case netlib.CustomGameChangeHandicaps:
+		return u.srv.rooms.handleCustomGameChangeHandicaps(u, r)
+	case netlib.CustomGameKick:
+		return u.srv.rooms.handleCustomGameKick(u, r)
+	case netlib.CustomGameBan:
+		return u.srv.rooms.handleCustomGameBan(u, r)
+	case netlib.CustomGameMakeNewLeader:
+		return u.srv.rooms.handleCustomGameMakeNewLeader(u, r)
+	case netlib.CustomGameDemoteBrawler:
+		return u.srv.rooms.handleCustomGameDemote(u, r, false)
+	case netlib.CustomGameDemoteForce:
+		return u.srv.rooms.handleCustomGameDemote(u, r, true)
+	case netlib.LeaveSpectateLobby:
+		return u.srv.rooms.handleLeaveSpectateLobby(u)
+	case netlib.CustomGameAskGameList:
+		return u.srv.rooms.handleCustomGameAskGameList(u)
+	case netlib.CustomGameExitScoreboard:
+		return u.srv.rooms.handleCustomGameExitScoreboard(u)
+	case netlib.CustomGameOpenSettingsMenu, netlib.CustomGameDecline:
+		return nil
+	case netlib.EnterLevelSelect:
+		return u.srv.rooms.handleEnterLevelSelect(u)
+	case netlib.ExitLevelSelect:
+		return u.srv.rooms.handleExitLevelSelect(u)
+	case netlib.LevelSelectChoice:
+		return u.srv.rooms.handleLevelSelectChoice(u, r)
+	case netlib.LevelSelectDoneStriking:
+		return u.srv.rooms.handleLevelSelectDoneStriking(u, r)
+	case netlib.MatchmakingJoin:
+		return u.srv.rooms.handleMatchmakingJoin(u)
+	case netlib.MatchmakingLeave:
+		return u.srv.rooms.handleMatchmakingLeave(u)
+	case netlib.MatchmakingForceStart:
+		return u.srv.rooms.handleMatchmakingForceStart(u)
 	}
 	log.Printf("[user %s] unhandled packet %d (%d bytes)", u.tag, p.Type, len(p.Payload))
 	return nil
@@ -154,8 +235,10 @@ func (u *userConn) login(r *netlib.Reader) error {
 		return u.send(netlib.New(netlib.SwitchNoAuth).Finish())
 	}
 	u.player = p
+	state := newLobbyState(p)
+	u.brawlhallaID = state.BrawlhallaID
 	log.Printf("[user %s] signed in as %s", u.tag, redact.Tag(p.PID))
-	return u.send(beginLobby(newLobbyState(p)))
+	return u.send(beginLobby(state))
 }
 
 // dump writes a packet to -dump-dir (development only). The login packet carries

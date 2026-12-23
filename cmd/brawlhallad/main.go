@@ -27,15 +27,58 @@ import (
 )
 
 var (
-	userAddr   = flag.String("user-addr", ":22690", "user server TCP listen address")
-	healthAddr = flag.String("health-addr", ":22692", "health listen address")
-	dumpDir    = flag.String("dump-dir", "", "development only: write every packet but the login's to this directory")
-	devTrust   = flag.Bool("dev-trust-tokens", false, "development only: accept any login token without asking nx-baas")
+	userAddr    = flag.String("user-addr", ":22690", "user server TCP listen address")
+	gameAddr    = flag.String("game-addr", ":22691", "game server TCP+UDP listen address")
+	gameHost    = flag.String("game-host", "127.0.0.1", "public game server IPv4/host sent in GAMESERVER_READY")
+	gameTCPPort = flag.Uint("game-tcp-port", 0, "advertised game server TCP port (defaults to -game-addr port)")
+	gameUDPPort = flag.Uint("game-udp-port", 0, "advertised game server UDP port (defaults to -game-addr port)")
+	healthAddr  = flag.String("health-addr", ":22692", "health listen address")
+	dumpDir     = flag.String("dump-dir", "", "development only: write every packet but the login's to this directory")
+	devTrust    = flag.Bool("dev-trust-tokens", false, "development only: accept any login token without asking nx-baas")
 )
 
 func main() {
 	flag.Parse()
-	srv := newServer(newIdentityClient())
+
+	gs := newGameServer(*gameHost, uint32(*gameTCPPort), uint16(*gameUDPPort))
+	if *gameAddr != "" {
+		gameTCPLn, err := net.Listen("tcp", *gameAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		udpAddr, err := net.ResolveUDPAddr("udp", *gameAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		gameUDPConn, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		advTCP := uint32(*gameTCPPort)
+		if advTCP == 0 {
+			advTCP = uint32(gameTCPLn.Addr().(*net.TCPAddr).Port)
+		}
+		advUDP := uint16(*gameUDPPort)
+		if advUDP == 0 {
+			advUDP = uint16(gameUDPConn.LocalAddr().(*net.UDPAddr).Port)
+		}
+		gs.setAdvertiseAddr(*gameHost, advTCP, advUDP)
+		log.Printf("[brawlhalla] game server TCP+UDP on %s (advertised %s:%d/%d)", *gameAddr, *gameHost, advTCP, advUDP)
+
+		go gs.serveUDP(gameUDPConn)
+		go func() {
+			for {
+				c, err := gameTCPLn.Accept()
+				if err != nil {
+					log.Printf("[brawlhalla] game accept: %v", err)
+					continue
+				}
+				go gs.serveTCP(c)
+			}
+		}()
+	}
+
+	srv := newServer(newIdentityClient(), gs)
 
 	go func() {
 		h := http.NewServeMux()

@@ -10,5 +10,5 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs
 FROM gcr.io/distroless/static@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 COPY --from=build /out/brawlhallad /brawlhallad
 USER nonroot:nonroot
-EXPOSE 22690 22692
+EXPOSE 22690 22691 22692
 ENTRYPOINT ["/brawlhallad"]
